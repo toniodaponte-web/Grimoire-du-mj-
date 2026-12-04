@@ -3,6 +3,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Grimoire du MJ</title><meta name="description" content="Grimoire du MJ : outil de jeu de rôle autonome">
 <link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=Almendra+SC&family=Space+Grotesk:wght@500;700&family=Caveat:wght@500;700&display=swap" rel="stylesheet">
+<script>(function(){if(window.Peer)return;var u=['https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js','https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js'],i=0;function l(){if(i>=u.length)return;var s=document.createElement('script');s.src=u[i++];s.onerror=l;document.head.appendChild(s)}l()})()</script>
 <style>
 :root{--bg:#14100c;--card:rgba(30,22,16,.94);--ink:#f6ecd8;--mut:#cdb897;--acc:#c9a227;--accink:#1a1208;--line:rgba(201,162,39,.38);color-scheme:dark;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
 *{box-sizing:border-box}
@@ -249,48 +250,106 @@ button:disabled{opacity:.45}
 const R=['Commun','Rare','Épique','Légendaire'],STATS=['FOR','DEX','CON','INT','SAG','CHA'];
 const PRE=[['Forêt des esprits','#0e1510','#d9402b'],['Esprit bleu','#0c1418','#4fb7e6'],['Archive rouge','#16100e','#e0522f'],['Nuit VHS','#121212','#c9bfa5'],['Mousse','#141c10','#8fb04a'],['Lanterne','#1b130a','#e59a2f'],['Parchemin','#e9dfc4','#9c3a22']];
 
-/* ====== Couche locale (remplace la base Claude) : tout est stocké dans localStorage ====== */
+/* ====== Room : le navigateur du MJ héberge la partie, les joueurs s'y connectent avec un code (WebRTC via PeerJS) ====== */
+const Net={mode:'local',code:'',up:false,status:'',conns:new Set(),peer:null,conn:null,rid:0,acks:{},left:false};
+const rr=()=>{if(typeof db!=='undefined'&&db&&typeof render==='function')render()};
+const waitPeer=async()=>{for(let i=0;i<80&&!window.Peer;i++)await new Promise(r=>setTimeout(r,100));return !!window.Peer};
 const Local=(()=>{
-  const P='gdb:',mem={},subs={};
-  const load=p=>{try{return JSON.parse(localStorage.getItem(P+p)||'{}')}catch(e){return {}}};
+  const P='gdb:',mem={},subs={},CL=x=>x===undefined?undefined:JSON.parse(JSON.stringify(x));
+  const load=p=>{if(Net.mode==='client')return {};try{return JSON.parse(localStorage.getItem(P+p)||'{}')}catch(e){return {}}};
   const get=p=>mem[p]||(mem[p]=load(p));
-  const save=p=>{try{localStorage.setItem(P+p,JSON.stringify(mem[p]))}catch(e){delete mem[p];throw new Error('Stockage du navigateur plein : supprime des images ou exporte ta sauvegarde.')}};
+  const save=p=>{if(Net.mode==='client')return;try{localStorage.setItem(P+p,JSON.stringify(mem[p]))}catch(e){delete mem[p];throw new Error('Stockage du navigateur plein : supprime des images ou exporte ta sauvegarde.')}};
   const fire=p=>(subs[p]||[]).forEach(f=>f());
   const sub=(p,f)=>{(subs[p]=subs[p]||[]).push(f);setTimeout(f,0);return()=>{subs[p]=subs[p].filter(x=>x!==f)}};
-  const snapCol=p=>{const o=get(p),docs=Object.keys(o).map(id=>({id,exists:true,data:()=>JSON.parse(JSON.stringify(o[id]))}));return{docs,size:docs.length,empty:!docs.length}};
-  const col=path=>({
-    doc(id){return{
-      set:async d=>{const o=get(path),old=o[id];o[id]=JSON.parse(JSON.stringify(d));try{save(path)}catch(e){if(old===undefined)delete o[id];else o[id]=old;throw e}fire(path)},
-      update:async d=>{const o=get(path),old=o[id];o[id]={...(old||{}),...JSON.parse(JSON.stringify(d))};try{save(path)}catch(e){if(old===undefined)delete o[id];else o[id]=old;throw e}fire(path)},
-      delete:async()=>{const o=get(path);delete o[id];save(path);fire(path)},
-      onSnapshot(cb){return sub(path,()=>{const d=get(path)[id];cb({id,exists:!!d,data:()=>d&&JSON.parse(JSON.stringify(d))})})}}},
-    onSnapshot(cb,eb){return sub(path,()=>cb(snapCol(path)))}});
-  window.addEventListener('storage',e=>{if(e.key&&e.key.startsWith(P)){const p=e.key.slice(P.length);delete mem[p];fire(p)}});
-  const rd=(k,d)=>{try{return JSON.parse(localStorage.getItem(k)||'null')||d}catch(e){return d}};
-  const names=()=>rd('g_names',{});
+  const snapCol=p=>{const o=get(p),docs=Object.keys(o).map(id=>({id,exists:true,data:()=>CL(o[id])}));return{docs,size:docs.length,empty:!docs.length}};
+  const role=u=>(get('roles')[u]||{}).role;
+  const visible=(uid,path,doc)=>{if(doc==null)return true;if(path.startsWith('data/users/'))return path==='data/users/'+uid;
+    if(path==='msgs'){if(role(uid)==='admin')return true;const pid=(get('chars')[uid]||{}).pid;return !!pid&&(doc.from===pid||doc.to===pid)}return true};
+  const canWrite=(uid,path,id,kind,d)=>{if(role(uid)==='admin')return path!=='roles'&&path!=='accounts';
+    if(path==='chars')return id===uid&&kind!=='delete';
+    if(path==='bids')return kind==='set'&&String(id).endsWith('_'+uid)&&d&&d.uid===uid;
+    if(path==='msgs')return kind==='set'&&d&&d.from===(get('chars')[uid]||{}).pid;
+    if(path==='mapnotes')return kind==='set'?!!d&&d.by===uid:(get(path)[id]||{}).by===uid;
+    if(path==='rolls')return kind==='set';
+    return path==='data/users/'+uid};
+  const allPaths=()=>{const s=new Set(Object.keys(mem));for(let i=0;i<localStorage.length;i++){const k=localStorage.key(i);if(k.startsWith(P))s.add(k.slice(P.length))}return[...s]};
+  const snapshotFor=uid=>{const out={};allPaths().forEach(p=>{if(p.startsWith('data/users/')&&p!=='data/users/'+uid)return;const o=get(p),r={};for(const id in o)if(visible(uid,p,o[id]))r[id]=o[id];out[p]=r});return out};
+  const bcast=(path,id,doc)=>{Net.conns.forEach(c=>{if(c.open&&c.uid&&visible(c.uid,path,doc))try{c.send({t:'d',path,id,doc})}catch(e){}})};
+  const commit=async(path,id,kind,data)=>{const o=get(path),old=o[id],ap=()=>{if(kind==='delete')delete o[id];else if(kind==='set')o[id]=CL(data);else o[id]={...(old||{}),...CL(data)}},undo=()=>{if(old===undefined)delete o[id];else o[id]=old};
+    if(Net.mode==='client'){if(!Net.up||!Net.conn)throw new Error('Hors ligne : reconnexion à la room…');ap();fire(path);try{await Net.ask({t:'op',path,id,kind,data:CL(data)})}catch(e){undo();fire(path);throw e}return}
+    ap();try{save(path)}catch(e){undo();throw e}fire(path);if(Net.mode==='host')bcast(path,id,o[id]===undefined?null:o[id])};
+  Net.ask=msg=>new Promise((ok,ko)=>{const rid=++Net.rid;Net.acks[rid]=r=>r.ok?ok():ko(new Error(r.msg||'Refusé par la room'));setTimeout(()=>{if(Net.acks[rid]){delete Net.acks[rid];ko(new Error('La room ne répond pas.'))}},10000);Net.conn.send({...msg,rid})});
+  const col=path=>({doc(id){return{set:d=>commit(path,id,'set',d),update:d=>commit(path,id,'update',d),delete:()=>commit(path,id,'delete'),
+      onSnapshot(cb){return sub(path,()=>{const d=get(path)[id];cb({id,exists:!!d,data:()=>CL(d)})})}}},
+    onSnapshot(cb){return sub(path,()=>cb(snapCol(path)))}});
+  window.addEventListener('storage',e=>{if(Net.mode!=='client'&&e.key&&e.key.startsWith(P)){const p=e.key.slice(P.length);delete mem[p];fire(p)}});
+  /* hôte */
+  const hostMsg=async(c,m)=>{if(!m)return;
+    if(m.t==='hello'){c.uid=m.uid;c.nm=m.name;try{await commit('accounts',m.uid,'set',{name:m.name})}catch(e){}c.send({t:'init',data:snapshotFor(m.uid)});rr()}
+    else if(m.t==='op'){let ok=true,msg='';try{if(!c.uid)throw new Error('Non identifié.');if(!canWrite(c.uid,m.path,m.id,m.kind,m.data))throw new Error('Action refusée (droits insuffisants).');await commit(m.path,m.id,m.kind,m.data)}catch(e){ok=false;msg=e.message}
+      c.send({t:'ack',rid:m.rid,ok,msg});if(!ok){const d=get(m.path)[m.id];c.send({t:'d',path:m.path,id:m.id,doc:d===undefined?null:d})}}};
+  const startHost=async(code,uid,name)=>{Net.mode='host';Net.code=code;Net.left=false;Net.status='Connexion…';try{await commit('accounts',uid,'set',{name})}catch(e){}
+    if(!await waitPeer()){Net.status='Hors ligne (PeerJS indisponible)';return}
+    await new Promise(res=>{let tries=0;const open=()=>{const pr=new Peer('grimoire-'+code);Net.peer=pr;
+      pr.on('open',()=>{Net.up=true;Net.status='En ligne';rr();res()});
+      pr.on('connection',c=>{Net.conns.add(c);c.on('data',m=>hostMsg(c,m));c.on('close',()=>{Net.conns.delete(c);rr()});c.on('error',()=>{})});
+      pr.on('disconnected',()=>{Net.up=false;rr();try{pr.reconnect()}catch(e){}});
+      pr.on('error',e=>{if(e.type==='unavailable-id'&&tries++<6){Net.status='Code encore occupé, nouvelle tentative…';setTimeout(()=>{try{pr.destroy()}catch(x){}open()},3000)}else{Net.status='Erreur réseau : '+e.type;res()}rr()})};open();setTimeout(res,12000)})};
+  /* joueur */
+  const clientMsg=(m,done)=>{if(!m)return;
+    if(m.t==='init'){for(const p of Object.keys(mem))if(!(p in m.data))mem[p]={};for(const p in m.data)mem[p]=m.data[p];Net.up=true;Net.status='En ligne';Object.keys(mem).forEach(fire);done();rr()}
+    else if(m.t==='d'){const o=get(m.path);if(m.doc===null)delete o[m.id];else o[m.id]=m.doc;fire(m.path)}
+    else if(m.t==='ack'){const f=Net.acks[m.rid];if(f){delete Net.acks[m.rid];f(m)}}};
+  const joinRoom=async(code,uid,name)=>{Net.mode='client';Net.code=code;Net.up=false;Net.left=false;Object.keys(mem).forEach(k=>delete mem[k]);
+    if(!await waitPeer())throw new Error('Impossible de charger PeerJS : une connexion internet est nécessaire.');
+    let first=true,done,fail;const ready=new Promise((a,b)=>{done=a;fail=b});
+    const connect=()=>{try{Net.peer&&Net.peer.destroy()}catch(e){}const pr=new Peer();Net.peer=pr;
+      pr.on('open',()=>{const c=pr.connect('grimoire-'+code,{reliable:true});Net.conn=c;c.on('open',()=>c.send({t:'hello',uid,name}));c.on('data',m=>clientMsg(m,done));
+        c.on('close',()=>{Net.up=false;Net.status='Déconnecté — reconnexion…';rr();if(!Net.left)setTimeout(connect,2500)});c.on('error',()=>{})});
+      pr.on('error',e=>{if(first)fail(new Error(e.type==='peer-unavailable'?'Room introuvable : vérifie le code, et que le MJ a bien ouvert sa room.':'Erreur réseau ('+e.type+').'));else if(!Net.left)setTimeout(connect,4000)})};
+    connect();const t=setTimeout(()=>fail(new Error('La room ne répond pas (délai dépassé).')),20000);
+    await ready.finally(()=>clearTimeout(t));first=false};
   const resize=(file,max)=>new Promise((ok,ko)=>{const fr=new FileReader();fr.onerror=()=>ko(new Error('Lecture du fichier impossible.'));fr.onload=()=>{const im=new Image();im.onerror=()=>ko(new Error('Image illisible.'));im.onload=()=>{const k=Math.min(1,max/Math.max(im.width,im.height)),cv=document.createElement('canvas');cv.width=Math.max(1,Math.round(im.width*k));cv.height=Math.max(1,Math.round(im.height*k));cv.getContext('2d').drawImage(im,0,0,cv.width,cv.height);let u=cv.toDataURL('image/webp',.82);if(!u.startsWith('data:image/webp'))u=cv.toDataURL('image/png');ok(u)};im.src=fr.result};fr.readAsDataURL(file)});
+  const rd=(k,d)=>{try{return JSON.parse(localStorage.getItem(k)||'null')||d}catch(e){return d}},wr=(k,v)=>{try{localStorage.setItem(k,typeof v==='string'?v:JSON.stringify(v))}catch(e){}};
   return{
-    db:{collection:col},
-    assets:{upload:async f=>({url:await resize(f,1400)})},
-    names,
+    db:{collection:col},assets:{upload:async f=>({url:await resize(f,1400)})},startHost,joinRoom,
+    names:()=>{const o={},a=get('accounts');for(const k in a)o[k]=a[k].name;return o},
     profile:()=>{try{return JSON.parse(sessionStorage.getItem('g_prof')||'null')}catch(e){return null}},
-    setProfile(p){try{sessionStorage.setItem('g_prof',JSON.stringify(p))}catch(e){}try{localStorage.setItem('g_last',JSON.stringify(p))}catch(e){}const n=names();n[p.id]=p.name;try{localStorage.setItem('g_names',JSON.stringify(n))}catch(e){}},
+    setProfile(p){try{sessionStorage.setItem('g_prof',JSON.stringify(p))}catch(e){}wr('g_last',p)},
     clearProfile(){try{sessionStorage.removeItem('g_prof')}catch(e){}},
-    last:()=>rd('g_last',null),
-    exportAll(){const data={};for(let i=0;i<localStorage.length;i++){const k=localStorage.key(i);if(k.startsWith(P))data[k.slice(P.length)]=JSON.parse(localStorage.getItem(k))}return JSON.stringify({grimoire:1,names:names(),data})},
-    importAll(txt){const j=JSON.parse(txt);if(!j||!j.grimoire||!j.data)throw new Error('Fichier de sauvegarde invalide.');const del=[];for(let i=0;i<localStorage.length;i++){const k=localStorage.key(i);if(k.startsWith(P))del.push(k)}del.forEach(k=>localStorage.removeItem(k));for(const p in j.data)localStorage.setItem(P+p,JSON.stringify(j.data[p]));const n={...names(),...(j.names||{})};localStorage.setItem('g_names',JSON.stringify(n))}
+    last:()=>rd('g_last',null),room:()=>localStorage.getItem('g_room')||'',setRoom:c=>wr('g_room',c),
+    device(){let d=localStorage.getItem('g_dev');if(!d){d=Math.random().toString(36).slice(2,6);wr('g_dev',d)}return d},
+    exportAll(){const data={};for(let i=0;i<localStorage.length;i++){const k=localStorage.key(i);if(k.startsWith(P))data[k.slice(P.length)]=JSON.parse(localStorage.getItem(k))}return JSON.stringify({grimoire:1,data})},
+    importAll(txt){const j=JSON.parse(txt);if(!j||!j.grimoire||!j.data)throw new Error('Fichier de sauvegarde invalide.');const del=[];for(let i=0;i<localStorage.length;i++){const k=localStorage.key(i);if(k.startsWith(P))del.push(k)}del.forEach(k=>localStorage.removeItem(k));for(const p in j.data)localStorage.setItem(P+p,JSON.stringify(j.data[p]))}
   }})();
 const isImg=s=>typeof s==='string'&&(s.startsWith('data:image/')||s.startsWith('/_blob/'));
-function pickProfile(){return new Promise(ok=>{const cur=Local.profile();if(cur)return ok(cur);
-  const app=$('#app'),last=Local.last(),nm=h('input',{placeholder:'Ton nom (ex : Alia)',value:last?last.name:''}),nms=Local.names();
-  const go=gm=>{const n=nm.value.trim();if(!n){nm.focus();return}const id=gm?'mj_'+n.toLowerCase().replace(/[^a-z0-9]+/g,'-'):'u_'+n.toLowerCase().replace(/[^a-z0-9]+/g,'-');const p={id,name:n,gm};Local.setProfile(p);app.replaceChildren();ok(p)};
-  app.replaceChildren(h('h1',{},h('span',{class:'kj'},'冒険'),'Grimoire du MJ'),h('div',{class:'card'},h('b',{},'Qui es-tu ?'),h('p',{class:'mut'},'Tout est enregistré dans ce navigateur. Les onglets d’un même navigateur se synchronisent en direct ; pour jouer sur plusieurs appareils, le MJ exporte puis importe la sauvegarde.'),nm,h('div',{class:'row'},h('button',{class:'pri',onclick:()=>go(true)},'👑 Je suis le MJ'),h('button',{class:'pri',onclick:()=>go(false)},'🧙 Je suis un joueur')),
-    Object.keys(nms).length?h('div',{},h('p',{class:'mut'},'Profils déjà utilisés :'),Object.keys(nms).map(id=>h('button',{class:'sm',onclick:()=>{const gm=id.startsWith('mj_');Local.setProfile({id,name:nms[id],gm});app.replaceChildren();ok({id,name:nms[id],gm})}},(id.startsWith('mj_')?'👑 ':'🧙 ')+nms[id]))):null))})}
+const newCode=()=>{const a='ABCDEFGHJKLMNPQRSTUVWXYZ23456789';let c='';for(let i=0;i<6;i++)c+=a[Math.floor(Math.random()*a.length)];return c};
+const slug=n=>n.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g,'').replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'')||'x';
+function pickProfile(){return new Promise(ok=>{const app=$('#app');
+  const done=async p=>{app.replaceChildren(h('h1',{},h('span',{class:'kj'},'冒険'),'Grimoire du MJ'),h('div',{class:'card'},p.gm?'🏠 Ouverture de la room '+p.code+'…':'🔌 Connexion à la room '+p.code+'…'));
+    try{if(p.gm)await Local.startHost(p.code,p.id,p.name);else await Local.joinRoom(p.code,p.id,p.name);Local.setProfile(p);app.replaceChildren();ok(p)}
+    catch(e){Net.left=true;try{Net.peer&&Net.peer.destroy()}catch(x){}Net.conn=null;Net.mode='local';Local.clearProfile();draw(e.message)}};
+  const draw=msg=>{const last=Local.last(),rc=Local.room(),hs=(location.hash.match(/room=([A-Za-z0-9]+)/)||[])[1];
+    const nm=h('input',{placeholder:'Ton nom (ex : Alia)',value:last?last.name:''}),cd=h('input',{placeholder:'Code de la room (ex : K7QD2M)',value:(hs||(last&&!last.gm?last.code:'')||'').toUpperCase(),style:'text-transform:uppercase'});
+    const gm=code=>{const n=nm.value.trim();if(!n){nm.focus();return}Local.setRoom(code);done({id:'mj_'+slug(n),name:n,gm:true,code})};
+    const pl=()=>{const n=nm.value.trim(),c=cd.value.trim().toUpperCase();if(!n){nm.focus();return}if(!c){cd.focus();return}done({id:'u_'+slug(n)+'_'+Local.device(),name:n,gm:false,code:c})};
+    app.replaceChildren(h('h1',{},h('span',{class:'kj'},'冒険'),'Grimoire du MJ'),msg?h('p',{class:'err'},msg):null,
+      h('div',{class:'card'},h('label',{class:'mut'},'Ton nom'),nm),
+      h('div',{class:'card'},h('b',{},'👑 Maître du jeu'),h('p',{class:'mut'},'Ton navigateur héberge la room : garde cette page ouverte pendant la partie. Les données restent enregistrées chez toi.'),
+        h('button',{class:'pri',onclick:()=>gm(rc||newCode())},rc?'👑 Reprendre ma room '+rc:'👑 Créer ma room'),rc?h('button',{class:'sm',onclick:()=>gm(newCode())},'🔄 Nouveau code'):null),
+      h('div',{class:'card'},h('b',{},'🧙 Joueur'),h('p',{class:'mut'},'Entre le code donné par ton MJ.'),cd,h('button',{class:'pri',onclick:pl},'🧙 Rejoindre la room')),
+      last&&last.code?h('button',{class:'sm',onclick:()=>done(last)},'↩ Reprendre : '+(last.gm?'👑 ':'🧙 ')+last.name+' · '+last.code):null)};
+  const cur=Local.profile();if(cur)done(cur);else draw()})}
 function toolbar(){const pr=Local.profile()||{name:'?'},row=h('div',{class:'row',style:'gap:6px;margin:6px 0'});
-  row.append(h('button',{class:'sm',onclick:()=>{Local.clearProfile();location.reload()}},'👤 '+pr.name+' · changer'));
-  if(canEd){const f=h('input',{type:'file',accept:'.json,application/json',style:'display:none'});
+  const dot=Net.mode==='local'?'⚪':Net.up?'🟢':'🔴';
+  row.append(h('button',{class:'sm',onclick:()=>{Net.left=true;Local.clearProfile();location.reload()}},'👤 '+pr.name+' · changer'),
+    h('span',{class:'bx'},dot+' Room '+Net.code+(Net.mode==='host'?' · '+[...Net.conns].filter(c=>c.open&&c.uid).length+' joueur(s)':'')));
+  if(Net.mode==='host'&&!Net.up&&Net.status)row.append(h('span',{class:'mut'},Net.status));
+  if(canEd&&Net.mode==='host'){const f=h('input',{type:'file',accept:'.json,application/json',style:'display:none'});
     f.onchange=async()=>{try{if(!f.files[0])return;if(!confirm('Remplacer toutes les données par cette sauvegarde ?'))return;Local.importAll(await f.files[0].text());location.reload()}catch(e){err=e.message;render()}};
-    row.append(h('button',{class:'sm',onclick:()=>{const a=h('a',{href:URL.createObjectURL(new Blob([Local.exportAll()],{type:'application/json'})),download:'grimoire-sauvegarde-'+new Date().toISOString().slice(0,10)+'.json'});document.body.append(a);a.click();a.remove()}},'💾 Exporter'),h('button',{class:'sm',onclick:()=>f.click()},'📂 Importer'),f)}
+    row.append(h('button',{class:'sm',onclick:()=>{const u=location.origin+location.pathname+'#room='+Net.code;try{navigator.clipboard.writeText(u);flash='Lien copié : '+u}catch(e){flash='Lien : '+u}render()}},'📋 Copier le lien'),
+      h('button',{class:'sm',onclick:()=>{if(!confirm('Générer un nouveau code ? Les joueurs devront rejoindre avec le nouveau.'))return;const p=Local.profile();p.code=newCode();Local.setProfile(p);Local.setRoom(p.code);location.reload()}},'🔄 Nouveau code'),
+      h('button',{class:'sm',onclick:()=>{const a=h('a',{href:URL.createObjectURL(new Blob([Local.exportAll()],{type:'application/json'})),download:'grimoire-sauvegarde-'+new Date().toISOString().slice(0,10)+'.json'});document.body.append(a);a.click();a.remove()}},'💾 Exporter'),h('button',{class:'sm',onclick:()=>f.click()},'📂 Importer'),f)}
   return row}
 const S={enemies:[],combat:[],hits:[],msgs:[],maps:[],mappieces:[],mapnotes:[],pnotes:[],recipes:[],rolls:[],world:[],items:[],players:[],gifts:[],auction:[],bids:[],chars:[],roles:[],names:{}};
 let db,usr,assets,myId=null,canEd=false,gtab='world',ptab='sheet',preview=false,armed=null,err='',pending=false,flash='',ready=false,seenG=null;
@@ -327,7 +386,7 @@ function doRender(){
   pending=false;applyTheme();
   const app=$('#app');app.replaceChildren();app.classList.toggle('anim',animNext);animNext=false;
   if(!db){app.append(h('h1',{},h('span',{class:'kj'},'冒険'),'Grimoire du MJ'),h('p',{class:'mut'},'Stockage local indisponible dans ce navigateur (navigation privée ?).'));return}
-  app.append(h('div',{class:'row',style:'justify-content:space-between;gap:6px'},h('span',{class:'bx'},isAdmin()?'Maître du jeu / 司会':'Aventurier / 冒険者'),h('span',{class:'bx'},'v18')),h('h1',{},h('span',{class:'kj'},'冒険'),W().name||'Grimoire du MJ'),h('div',{class:'orn'},h('span',{},'✦ ⚔ ✦')));
+  app.append(h('div',{class:'row',style:'justify-content:space-between;gap:6px'},h('span',{class:'bx'},isAdmin()?'Maître du jeu / 司会':'Aventurier / 冒険者'),h('span',{class:'bx'},'v19')),h('h1',{},h('span',{class:'kj'},'冒険'),W().name||'Grimoire du MJ'),h('div',{class:'orn'},h('span',{},'✦ ⚔ ✦')));
   app.append(toolbar());
   if(isAdmin())app.append(h('div',{class:'row'},h('span',{class:'mut g'},preview?'Aperçu joueur':'👑 Maître du Jeu'),h('button',{class:'sm',onclick:()=>{preview=!preview;flash='';animNext=true;render()}},preview?'← Retour MJ':'👁 Voir comme joueur')));
   if(err)app.append(h('p',{class:'err'},err));
@@ -935,12 +994,13 @@ function playerView(){
 }
 
 (async()=>{
-  try{const pf=await pickProfile();usr={profiles:async ids=>{const n=Local.names(),o={};ids.forEach(x=>{if(n[x])o[x]={name:n[x]}});return o}};canEd=!!pf.gm||location.hash==='#mj';myId=pf.id;db=Local.db;assets=Local.assets}catch(e){}
+  try{const pf=await pickProfile();usr={profiles:async x=>{const n=Local.names(),o={};x.forEach(k=>{if(n[k])o[k]={name:n[k]}});return o}};canEd=!!pf.gm||location.hash==='#mj';myId=pf.id;db=Local.db;assets=Local.assets}catch(e){}
   render();if(!db)return;
   sub('world');sub('rolls');sub('recipes');sub('maps');sub('mappieces');sub('mapnotes');sub('enemies');sub('combat');sub('msgs');
   sub('hits',()=>{const ids=new Set(S.hits.map(x=>x.id));if(hitSeen)S.hits.filter(x=>!hitSeen.has(x.id)&&x.dmg>0&&Date.now()-x.ts<10000&&x.cid===CB().cid).forEach(hitAnim);hitSeen=ids});
   try{if(myId)db.collection('data/users/'+myId).onSnapshot(sn=>{S.pnotes=sn.docs.filter(d=>d.id.startsWith('pn_')).map(d=>({id:d.id,...d.data()}));snapRender()},()=>{})}catch(e){}sub('items');sub('players');sub('roles');
-  sub('chars',()=>{checkDeath();const ids=S.chars.map(c=>c.id);if(usr&&ids.length)usr.profiles(ids).then(p=>{S.names=p;snapRender()}).catch(()=>{})});
+  const refNames=()=>{const ids=S.chars.map(c=>c.id);if(usr&&ids.length)usr.profiles(ids).then(p=>{S.names=p;snapRender()}).catch(()=>{})};sub('accounts',refNames);
+  sub('chars',()=>{checkDeath();refNames()});
   sub('auction',aucWatch);sub('bids');
   sub('gifts',()=>{const c=myChar(),ids=new Set(S.gifts.map(g=>g.id));
     if(seenG&&c&&S.gifts.some(g=>g.pid===c.pid&&!seenG.has(g.id)))boom();seenG=ids});
